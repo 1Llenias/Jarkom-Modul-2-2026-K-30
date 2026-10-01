@@ -1,0 +1,6 @@
+#!/bin/bash
+apt update && apt install apache2-utils -y
+ab -n 250 -c 10 http://static.K30.com/
+ab -n 250 -c 10 http://www.K30.com/
+# -n 250  -> total 250 HTTP request
+# -c 10   -> maksimal 10 request berjalan bersamaan

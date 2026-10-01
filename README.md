@@ -1307,3 +1307,590 @@ Hasil verifikasi:
 ![](./assets/11-2-verifikasi-proxy-balancer.png)
 
 ---
+
+## 12 Memberikan Credential Untuk Admin
+
+### 12.1 setup cred di penny
+```c
+htpasswd -c /etc/apache2/.htpasswd prabs
+# dengan password pakar_pinter_jadi_gob***
+```
+
+### 12.2 Update config apache
+
+> tambahin ini:
+
+```c
+<Location "/admin">
+    AuthType Basic
+    AuthName "Restricted Area"
+    AuthUserFile /etc/apache2/.htpasswd
+    Require user prabs
+</Location>
+```
+
+```c
+cat > /etc/apache2/sites-available/penny-proxy.conf <<'EOF'
+<VirtualHost *:80>
+
+    ServerName penny.K30.com
+
+    ProxyPreserveHost On
+    ProxyRequests Off
+
+    <Proxy "balancer://vault">
+        BalancerMember http://192.226.1.4
+        BalancerMember http://192.226.1.5
+
+        ProxySet lbmethod=byrequests
+    </Proxy>
+
+    <Location "/admin">
+        AuthType Basic
+        AuthName "Restricted Area"
+        AuthUserFile /etc/apache2/.htpasswd
+        Require user prabs
+    </Location>
+
+    ProxyPass / balancer://vault/
+    ProxyPassReverse / balancer://vault/
+
+    RequestHeader set X-Real-IP expr=%{REMOTE_ADDR}
+
+</VirtualHost>
+EOF
+```
+
+### 12.3 Restart service
+
+```c
+service apache2 restart
+```
+
+### 12.4 Tambahkan asset admin
+
+```c
+cat > /var/www/html/admin <<'EOF'
+<!DOCTYPE html>
+<html>
+<body>
+    <h1>Secret Admin Area</h1>
+    <p>Authenticated successfully.</p>
+</body>
+</html>
+EOF
+```
+
+### Test
+
+> unauthorize
+
+```c
+curl -i http://192.226.3.2/admin
+```
+
+> authorize
+
+```c
+curl -i -u 'prabs:pakar_pinter_jadi_gob***' http://192.226.3.2/admin
+```
+
+---
+
+## 13. Setting Agar menggunakan canonical name
+
+### 13.1 Penny
+
+ubah config apache menjadi
+```c
+<VirtualHost *:80>
+    ServerName penny.K30.com
+    ServerAlias 192.226.3.2
+
+    Redirect permanent / http://www.K30.com/
+</VirtualHost>
+
+<VirtualHost *:80>
+    ServerName www.K30.com
+
+    ProxyPreserveHost On
+    ProxyRequests Off
+
+    <Proxy "balancer://vault">
+        BalancerMember http://192.226.1.4
+        BalancerMember http://192.226.1.5
+        ProxySet lbmethod=byrequests
+    </Proxy>
+
+    <Location "/admin">
+        AuthType Basic
+        AuthName "Restricted Area"
+        AuthUserFile /etc/apache2/.htpasswd
+        Require user prabs
+    </Location>
+
+    ProxyPass / balancer://vault/
+    ProxyPassReverse / balancer://vault/
+
+    RequestHeader set X-Real-IP expr=%{REMOTE_ADDR}
+
+</VirtualHost>
+```
+
+> bikin virtualhost baru, kalo resolve penny.K30.com atau IP nya maka return 301, kalo resolve www.K30.com return normal
+
+### 13.2 Abbey
+
+ubah config nginx menjadi
+```c
+upstream core_backend {
+    server 192.226.1.6;
+    server 192.226.1.7;
+}
+
+server {
+    listen 80 default_server;
+
+    server_name abbey.K30.com;
+
+    return 302 http://static.K30.com$request_uri;
+}
+
+server {
+    listen 80;
+
+    server_name static.K30.com;
+
+    location / {
+        proxy_pass http://core_backend;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+> kalo resolve abbey.K30.com atau IP nya, maka 302, kalo static.K30.com kaya awal
+
+---
+
+## 14 Membuat logger menampilkan IP client yang mengaksesnya
+### 14.1 Flow 
+- client request web
+- DNS resolve name ke reverse proxy
+- reverse proxy capture IP Client
+- reverse prxy meneruskan request ke backend, dan menyimpan log IP Client di backend 
+
+### 14.2 setup backend apache
+- aktifkan remoteip
+```c
+a2enmod remoteip
+```
+- buat config untuk mengambil X-Real-IP
+```c
+cat > /etc/apache2/conf-available/remoteip.conf <<'EOF'
+RemoteIPHeader X-Real-IP
+RemoteIPTrustedProxy 192.226.3.2
+EOF
+```
+- run remoteip
+```c
+a2enconf remoteip
+apache2ctl configtest
+service apache2 restart
+```
+
+### 14.3 setup backend nginx
+- tambahkan
+```c
+set_real_ip_from 192.226.2.2;
+real_ip_header X-Real-IP;
+```
+di `/etc/nginx/sites-available/core`
+
+- tambahkan 
+```c
+log_format main '$remote_addr - $remote_user [$time_local] '
+                    '"$request" $status $body_bytes_sent '
+                    '"$http_referer" "$http_user_agent"';
+
+        access_log /var/log/nginx/access.log main;
+```
+di dalam http di `/etc/nginx/nginx.conf`
+
+- cek log
+```c
+tail -n 10 /var/log/apache2/access.log #buat di apache
+tail -n 10 /var/log/nginx/access.log #buat di nginx
+```
+---
+
+## 15. Bikin jalur lain
+### 15.1 Bikin eternal di apache
+1. install dan activate php nya
+```c
+apt install php8.4-fpm -y
+mkdir -p /var/www/eternal
+service php8.4-fpm start
+service php8.4-fpm status
+```
+2. bikin php sederhana
+```c
+cat > /var/www/eternal/index.php <<'EOF'
+<?php
+echo "<h1>Eternal - Penny</h1>";
+echo "<p>PHP berhasil dirender.</p>";
+echo "<p>PHP Version: " . PHP_VERSION . "</p>";
+?>
+EOF
+```
+3. ubah config apache nya
+```c
+cat > /etc/apache2/sites-available/penny-proxy.conf <<'EOF'
+<VirtualHost *:80>
+    ServerName penny.K30.com
+    ServerAlias 192.226.3.2
+
+    Redirect permanent / http://www.K30.com/
+</VirtualHost>
+
+<VirtualHost *:80>
+    ServerName www.K30.com
+
+    ProxyPreserveHost On
+    ProxyRequests Off
+
+    Alias /eternal /var/www/eternal
+
+    <Directory /var/www/eternal>
+        Options Indexes FollowSymLinks
+        AllowOverride None
+        Require all granted
+        DirectoryIndex index.php index.html
+    </Directory>
+
+    <FilesMatch "\.php$">
+        SetHandler "proxy:unix:/run/php/php8.4-fpm.sock|fcgi://localhost/"
+    </FilesMatch>
+
+    ProxyPass /eternal !
+
+    <Proxy "balancer://vault">
+        BalancerMember http://192.226.1.4
+        BalancerMember http://192.226.1.5
+        ProxySet lbmethod=byrequests
+    </Proxy>
+
+    ProxyPass / balancer://vault/
+    ProxyPassReverse / balancer://vault/
+</VirtualHost>
+EOF
+```
+> yang diubah:
+```c
+    Alias /eternal /var/www/eternal
+
+    <Directory /var/www/eternal>
+        Options Indexes FollowSymLinks
+        AllowOverride None
+        Require all granted
+        DirectoryIndex index.php index.html
+    </Directory>
+
+    <FilesMatch "\.php$">
+        SetHandler "proxy:unix:/run/php/php8.4-fpm.sock|fcgi://localhost/"
+    </FilesMatch>
+
+    ProxyPass /eternal !
+```
+
+4. restart service
+```c
+a2enmod proxy_fcgi
+apache2ctl configtest
+service apache2 restart
+```
+
+### 15.2 Bikin orion di nginx
+1. bikin assetnya dulu
+```c
+mkdir -p /var/www/orion
+
+cat > /var/www/orion/index.html <<'EOF'
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Orion</title>
+</head>
+<body>
+    <h1>Orion - Abbey</h1>
+    <p>Static content berhasil disajikan.</p>
+</body>
+</html>
+EOF
+```
+2. ubah config nginx nya
+```c
+cat > /etc/nginx/sites-available/abbey-proxy <<'EOF'
+upstream core_backend {
+    server 192.226.1.6;
+    server 192.226.1.7;
+}
+
+server {
+    listen 80 default_server;
+
+    server_name abbey.K30.com;
+
+    return 302 http://static.K30.com$request_uri;
+}
+
+server {
+    listen 80;
+    server_name static.K30.com;
+
+    # Jalur khusus Orion - LOCAL STATIC
+    location = /orion {
+        return 301 /orion/;
+    }
+
+    location /orion/ {
+        alias /var/www/orion/;
+        index index.html;
+    }
+
+    # Request lainnya tetap ke Oblada/Molly
+    location / {
+        proxy_pass http://core_backend;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+```
+> yang diubah:
+```c
+    location = /orion {
+        return 301 /orion/;
+    }
+
+    location /orion/ {
+        alias /var/www/orion/;
+        index index.html;
+    }
+```
+
+---
+
+## 16 Stress Test
+1. install dulu apache utils nya `install apache2-utils`
+2. pake ApacheBench buat stress test nya
+```c
+ab -n 250 -c 10 http://static.K30.com/
+ab -n 250 -c 10 http://www.K30.com/
+```
+
+---
+
+## 17. Tambah TXT
+1. tambahin 
+```c
+alpha	IN	TXT	"alpha"
+beta	IN	TXT	"beta"
+gamma	IN	TXT	"gamma"
+delta	IN	TXT	"delta"
+epsilon	IN	TXT	"epsilon"
+```
+2. edit waktu `@       IN      SOA`
+dari `2026092903` ke `2026092904`
+3. reload
+`service bind9 reload`
+4. di alpha tes:
+```c
+dig alpha.K30.com TXT +short
+dig beta.K30.com TXT +short
+dig gamma.K30.com TXT +short
+dig delta.K30.com TXT +short
+dig epsilon.K30.com TXT +short
+```
+
+---
+
+## 18. Ubah DNS Abbey + TTL Cache
+### 18.1 Set TTL 15 detik
+1. di Prab edit `/etc/bind/K30/K30.com`, ubah record Abbey jadi
+```c
+abbey   15   IN   A   192.226.2.2
+```
+
+2. naikkan serial SOA, lalu reload
+```c
+named-checkzone K30.com /etc/bind/K30/K30.com
+service bind9 reload
+```
+
+3. di Alpha bersihkan cache lalu query untuk mengisi cache dengan IP lama
+```c
+rndc flush
+dig @127.0.0.1 abbey.K30.com A
+```
+> harus dapat `192.226.2.2` dengan TTL maksimal 15
+
+### 18.2 Ubah IP Abbey
+1. secepatnya ubah record di Prab ke IP fiktif
+```c
+abbey   15   IN   A   192.226.2.23
+```
+
+2. naikkan lagi serial SOA dan reload
+```c
+named-checkzone K30.com /etc/bind/K30/K30.com
+service bind9 reload
+```
+
+3. pastikan Tedd sudah sinkron
+```c
+dig @192.226.1.2 K30.com SOA +short
+dig @192.226.1.3 K30.com SOA +short
+```
+
+### 18.3 Tes 3 fase
+**Fase 1 - sebelum perubahan**
+```c
+dig @127.0.0.1 abbey.K30.com A
+```
+> hasil: `192.226.2.2`
+
+**Fase 2 - setelah perubahan tetapi belum 15 detik**
+```c
+dig @127.0.0.1 abbey.K30.com A
+```
+> masih `192.226.2.2` karena cache
+
+**Fase 3 - setelah TTL habis**
+```c
+sleep 16
+dig @127.0.0.1 abbey.K30.com A
+```
+> hasil berubah menjadi `192.226.2.23`
+
+---
+
+## 19. CNAME Outbound ke BadSSL
+### 19.1 Tambah CNAME
+1. di Prab tambahkan ke `/etc/bind/K30/K30.com`
+```c
+outbound    IN    CNAME    http.badssl.com.
+```
+
+2. naikkan serial SOA lalu reload
+```c
+named-checkzone K30.com /etc/bind/K30/K30.com
+service bind9 reload
+```
+
+3. cek dari Alpha
+```c
+dig @127.0.0.1 outbound.K30.com
+```
+> harus menunjukkan `outbound.K30.com` CNAME ke `http.badssl.com`
+
+### 19.2 Tes curl
+```c
+curl http://outbound.K30.com/
+curl http://http.badssl.com/
+```
+
+> Pada jaringan praktikum, `outbound.K30.com` terkena web filter berdasarkan HTTP Host header. Untuk membuktikan konten tujuannya sama:
+```c
+curl -H 'Host: http.badssl.com' http://outbound.K30.com/
+```
+> hasilnya sama dengan halaman `http.badssl.com`
+
+---
+
+## 20. Final Check + Autostart
+### 20.1 Kembalikan konfigurasi nomor 18
+1. di Prab kembalikan IP Abbey ke IP asli
+```c
+abbey   IN   A   192.226.2.2
+```
+
+2. naikkan serial SOA dan reload
+```c
+named-checkzone K30.com /etc/bind/K30/K30.com
+service bind9 reload
+```
+
+3. pastikan Prab dan Tedd sudah kembali normal
+```c
+dig @192.226.1.2 abbey.K30.com A +short
+dig @192.226.1.3 abbey.K30.com A +short
+```
+> keduanya harus `192.226.2.2`
+
+### 20.2 Aktifkan autostart service
+**Prab + Tedd**
+```c
+update-rc.d bind9 defaults
+```
+
+**Penny + Obladi + Desmond**
+```c
+update-rc.d apache2 defaults
+```
+
+**Penny**
+```c
+update-rc.d php8.4-fpm defaults
+```
+
+**Abbey**
+```c
+update-rc.d nginx defaults
+```
+
+**Oblada + Molly**
+```c
+update-rc.d nginx defaults
+update-rc.d php8.4-fpm defaults
+```
+
+**Alpha**
+```c
+update-rc.d named defaults
+```
+
+### 20.3 Final test
+1. cek DNS
+```c
+dig www.K30.com
+dig static.K30.com
+dig outbound.K30.com
+dig alpha.K30.com TXT +short
+dig abbey.K30.com A +short
+```
+
+2. cek web
+```c
+curl http://www.K30.com/
+curl http://static.K30.com/
+curl http://www.K30.com/eternal/
+curl http://static.K30.com/orion/
+```
+
+3. cek service di masing-masing node
+```c
+service bind9 status
+service apache2 status
+service nginx status
+service php8.4-fpm status
+```
+> jalankan sesuai service yang memang digunakan node tersebut
+
+4. restart node dan ulangi pengecekan
+> semua service harus otomatis hidup dan seluruh konfigurasi sebelumnya tetap berjalan.
